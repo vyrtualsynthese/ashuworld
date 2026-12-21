@@ -21,10 +21,10 @@
     "@ashuworld/gameconfig": "workspace:*",
     "@ashuworld/ledger": "workspace:*",
     "@ashuworld/providers": "workspace:*",
-    "@fastify/cookie": "^11.1.5",
-    "@fastify/helmet": "^13.2.0",
-    "@fastify/rate-limit": "^11.2.2",
-    "fastify": "^5.12.8",
+    "@fastify/cookie": "^11.1.6",
+    "@fastify/helmet": "^13.2.1",
+    "@fastify/rate-limit": "^11.3.0",
+    "fastify": "^5.12.10",
     "pg": "^8.23.1"
   },
   "devDependencies": {
