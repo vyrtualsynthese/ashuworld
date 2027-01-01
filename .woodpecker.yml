@@ -1,0 +1,204 @@
+# Woodpecker CI pipeline for ashuworld, run at https://ci.ashudev.com.
+#
+# Mirrors the former GitHub Actions ci.yml: verify and helm run on pull
+# requests, pushes to develop and v* tags; images and smoke run only on
+# pushes and tags, with images after verify and smoke after images.
+#
+# Operator setup, not stored in this file:
+#   - Repository secrets `ghcr_username` and `ghcr_token` (a GitHub token with
+#     packages:write) for ghcr.io.
+#   - Project setting Trusted -> Volumes enabled: the images and smoke steps
+#     mount the host Docker socket.
+when:
+  - event: pull_request
+  - event: push
+    branch: develop
+  - event: tag
+    ref: refs/tags/v*
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ashu
+      POSTGRES_PASSWORD: ashu
+      POSTGRES_DB: ashu
+  postgres-smoke:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ashu
+      POSTGRES_PASSWORD: ashu
+      POSTGRES_DB: ashu
+
+steps:
+  - name: wait-for-postgres
+    image: postgres:17-alpine
+    commands:
+      - |
+        for host in postgres postgres-smoke; do
+          until pg_isready -h "$host" -p 5432 -U ashu; do sleep 1; done
+        done
+
+  - name: verify
+    image: node:22-bookworm
+    depends_on:
+      - wait-for-postgres
+    environment:
+      TEST_DATABASE_URL: postgres://ashu:ashu@postgres:5432/ashu
+    commands:
+      - npm install --global pnpm@10.34.9
+      - pnpm install --frozen-lockfile
+      # A production dependency with a known high-severity advisory blocks the build: it
+      # would ship to the image without anything else in the pipeline noticing.
+      - pnpm audit --prod --audit-level=high
+      - pnpm typecheck
+      - pnpm lint
+      - pnpm test:coverage
+      # The web CSP allows `script-src 'self'` and `style-src 'self'` with no hash, so an
+      # inline script or style that a future Vite plugin emits would break the page in the
+      # browser and nowhere in the test suite. This builds the bundle and refuses one.
+      - pnpm --filter @ashuworld/web build
+      - node scripts/check-web-csp.mjs
+
+  - name: helm
+    image: debian:bookworm-slim
+    commands:
+      - apt-get update
+      - apt-get install -y --no-install-recommends bash ca-certificates coreutils curl tar
+      # Pinned rather than a setup action's default: the chart is checked with the same
+      # Helm the operator runs, so a rendering difference shows up here and not on the
+      # cluster. The tarball layout is the one get.helm.sh has used for both major versions.
+      # The published checksum is verified before anything is extracted, so a truncated or
+      # swapped download fails here instead of running a different binary.
+      - |
+        curl -fsSL --retry 3 --retry-all-errors -o /tmp/helm-v4.2.4-linux-amd64.tar.gz \
+          https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz
+        curl -fsSL --retry 3 --retry-all-errors -o /tmp/helm-v4.2.4-linux-amd64.tar.gz.sha256sum \
+          https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz.sha256sum
+        (cd /tmp && sha256sum -c helm-v4.2.4-linux-amd64.tar.gz.sha256sum)
+        tar -xzf /tmp/helm-v4.2.4-linux-amd64.tar.gz -C /tmp
+        install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+        helm version --short
+      - helm lint deploy/helm/ashuworld
+      # The render script asserts what the chart promises: three Deployments, the gated
+      # routes, the migration hook, hardened containers and no connection string in a
+      # manifest. It is the executable version of the chart's contract.
+      - bash deploy/helm/ashuworld/test/render.sh
+
+  - name: images
+    image: docker:27-cli
+    depends_on:
+      - verify
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      GHCR_USERNAME:
+        from_secret: ghcr_username
+      GHCR_TOKEN:
+        from_secret: ghcr_token
+    when:
+      - event: push
+        branch: develop
+      - event: tag
+        ref: refs/tags/v*
+    commands:
+      # GHCR requires a lowercase repository name; CI_REPO is the lowercase
+      # owner/repository path. Every image carries the commit SHA, which is what
+      # a deployment pins; `latest` is also pushed because values.yaml defaults to
+      # it, so a plain `helm install` without --set image.tag runs the newest
+      # develop build instead of failing to pull.
+      #
+      # The GHA build cache is not available here, so each pipeline builds cold
+      # unless a registry cache is added later.
+      - |
+        echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+        for image in api web worker; do
+          docker build -f "docker/$image.Dockerfile" \
+            -t "ghcr.io/$CI_REPO/$image:$CI_COMMIT_SHA" \
+            -t "ghcr.io/$CI_REPO/$image:latest" .
+          docker push "ghcr.io/$CI_REPO/$image:$CI_COMMIT_SHA"
+          docker push "ghcr.io/$CI_REPO/$image:latest"
+        done
+
+  # The smoke test the plan requires: the api image, its migrate entry point and its health
+  # route, against a fresh Postgres service container. It runs after the images step so a
+  # broken image is caught before it is deployed, not after.
+  - name: smoke
+    image: docker:27-cli
+    depends_on:
+      - images
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      GHCR_USERNAME:
+        from_secret: ghcr_username
+      GHCR_TOKEN:
+        from_secret: ghcr_token
+    when:
+      - event: push
+        branch: develop
+      - event: tag
+        ref: refs/tags/v*
+    commands:
+      - apk add --no-cache curl
+      # Containers started through the host socket share this step's network namespace, so
+      # they reach the postgres-smoke service by name and the curl checks below reach the
+      # api and web containers on 127.0.0.1. The names carry $HOSTNAME because the host
+      # Docker daemon is shared between pipelines.
+      - |
+        echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+        export IMAGE_PREFIX="ghcr.io/$CI_REPO"
+        export STEP_CONTAINER="$HOSTNAME"
+        export API="api-$HOSTNAME"
+        export WEB="web-$HOSTNAME"
+        trap 'docker rm -f "$API" "$WEB"' EXIT
+        docker pull "$IMAGE_PREFIX/api:$CI_COMMIT_SHA"
+        out="$(docker run --rm --network "container:$STEP_CONTAINER" \
+          -e DATABASE_URL=postgres://ashu:ashu@postgres-smoke:5432/ashu \
+          "$IMAGE_PREFIX/api:$CI_COMMIT_SHA" node dist/migrate.js)"
+        echo "$out"
+        printf '%s\n' "$out" | grep -q '5 migration file(s) found'
+        # A second run applies nothing: the bookkeeping table is the idempotence proof.
+        again="$(docker run --rm --network "container:$STEP_CONTAINER" \
+          -e DATABASE_URL=postgres://ashu:ashu@postgres-smoke:5432/ashu \
+          "$IMAGE_PREFIX/api:$CI_COMMIT_SHA" node dist/migrate.js)"
+        echo "$again"
+        printf '%s\n' "$again" | grep -q 'applied 0 migration'
+      - |
+        docker run -d --name "$API" --network "container:$STEP_CONTAINER" --read-only \
+          -e DATABASE_URL=postgres://ashu:ashu@postgres-smoke:5432/ashu \
+          -e PUBLIC_BASE_URL=http://localhost:3000 \
+          -e ERASURE_PEPPER=ci-pepper \
+          "$IMAGE_PREFIX/api:$CI_COMMIT_SHA"
+        for _ in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:3000/api/health > /tmp/health.json; then break; fi
+          sleep 1
+        done
+        cat /tmp/health.json
+        grep -q '"ok":true' /tmp/health.json
+      # The pages are served by nginx, not by the api, so its header set has its own check.
+      # Each grep asserts the value, not just the header's presence: a location block that
+      # drops the snippet loses the header, and a typo in the value is just as broken. Only
+      # a real response shows either.
+      - |
+        docker run -d --name "$WEB" --network "container:$STEP_CONTAINER" \
+          "$IMAGE_PREFIX/web:$CI_COMMIT_SHA"
+        for _ in $(seq 1 30); do
+          if curl -fsS -I http://127.0.0.1:8080/ > /tmp/web-headers.txt; then break; fi
+          sleep 1
+        done
+        cat /tmp/web-headers.txt
+        grep -qi 'content-security-policy:.*default-src' /tmp/web-headers.txt
+        grep -qi 'strict-transport-security: max-age=31536000; includeSubDomains' /tmp/web-headers.txt
+        grep -qi 'x-content-type-options: nosniff' /tmp/web-headers.txt
+        grep -qi 'referrer-policy: strict-origin-when-cross-origin' /tmp/web-headers.txt
+        grep -qi 'permissions-policy:' /tmp/web-headers.txt
+        # The hashed assets live in their own location block with its own include, and
+        # their names change every build, so the URL is read from the served document.
+        curl -fsS http://127.0.0.1:8080/ > /tmp/web-index.html
+        asset="$(grep -o '/assets/[^"]*\.js' /tmp/web-index.html | head -1)"
+        test -n "$asset"
+        curl -fsS -I "http://127.0.0.1:8080$asset" > /tmp/web-asset-headers.txt
+        cat /tmp/web-asset-headers.txt
+        grep -qi 'x-content-type-options: nosniff' /tmp/web-asset-headers.txt
+        grep -qi 'content-security-policy:.*default-src' /tmp/web-asset-headers.txt
